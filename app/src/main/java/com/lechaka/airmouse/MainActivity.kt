@@ -2,20 +2,36 @@ package com.lechaka.airmouse
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.os.Bundle
+import android.view.View
 import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.vision.core.RunningMode
+import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
+import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity() {
     private lateinit var previewView: PreviewView
     private lateinit var statusText: TextView
+    private lateinit var landmarkOverlay: LandmarkOverlay
+    private lateinit var cameraExecutor: ExecutorService
+    private var handLandmarker: HandLandmarker? = null
+    private var lastDetectionTime = 0L
 
     private val cameraPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -25,20 +41,27 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        cameraExecutor = Executors.newSingleThreadExecutor()
 
-        previewView = PreviewView(this)
+        previewView = PreviewView(this).apply {
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+        }
+        landmarkOverlay = LandmarkOverlay(this)
         statusText = TextView(this).apply {
-            text = "AirMouse AI • Camera preview starter"
-            textSize = 16f
-            setTextColor(android.graphics.Color.WHITE)
-            setPadding(24, 24, 24, 24)
-            setBackgroundColor(0x99000000.toInt())
+            text = "AirMouse AI • Starting hand tracker…"
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            setPadding(24, 22, 24, 22)
+            setBackgroundColor(0xCC101820.toInt())
         }
 
         val root = FrameLayout(this)
         root.addView(previewView, FrameLayout.LayoutParams(-1, -1))
+        root.addView(landmarkOverlay, FrameLayout.LayoutParams(-1, -1))
         root.addView(statusText, FrameLayout.LayoutParams(-1, FrameLayout.LayoutParams.WRAP_CONTENT))
         setContentView(root)
+
+        setupHandLandmarker()
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
             == PackageManager.PERMISSION_GRANTED
@@ -49,6 +72,51 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun setupHandLandmarker() {
+        try {
+            val baseOptions = BaseOptions.builder()
+                .setModelAssetPath("hand_landmarker.task")
+                .build()
+            val options = HandLandmarker.HandLandmarkerOptions.builder()
+                .setBaseOptions(baseOptions)
+                .setRunningMode(RunningMode.LIVE_STREAM)
+                .setNumHands(1)
+                .setMinHandDetectionConfidence(0.5f)
+                .setMinHandPresenceConfidence(0.5f)
+                .setMinTrackingConfidence(0.5f)
+                .setResultListener { result, _ -> showHandResult(result) }
+                .setErrorListener { error ->
+                    runOnUiThread {
+                        statusText.text = "Hand tracker error: ${error.message}"
+                    }
+                }
+                .build()
+            handLandmarker = HandLandmarker.createFromOptions(this, options)
+        } catch (error: Exception) {
+            statusText.text = "Could not load hand model: ${error.localizedMessage}"
+        }
+    }
+
+    private fun showHandResult(result: HandLandmarkerResult) {
+        val points = result.landmarks().firstOrNull()?.map {
+            // The front-camera preview is mirrored for a natural selfie view.
+            Pair(1f - it.x(), it.y())
+        } ?: emptyList()
+
+        val pointing = result.landmarks().firstOrNull()?.let { hand ->
+            hand.size > 8 && hand[8].y() < hand[6].y()
+        } == true
+
+        runOnUiThread {
+            landmarkOverlay.setLandmarks(points)
+            statusText.text = when {
+                points.isEmpty() -> "AirMouse AI • Show one hand to the camera"
+                pointing -> "Hand detected • Index finger raised"
+                else -> "Hand detected • Tracking 21 landmarks"
+            }
+        }
+    }
+
     private fun startCamera() {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
         cameraProviderFuture.addListener({
@@ -56,17 +124,95 @@ class MainActivity : ComponentActivity() {
             val preview = Preview.Builder().build().also {
                 it.surfaceProvider = previewView.surfaceProvider
             }
+            val analysis = ImageAnalysis.Builder()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .build()
+            analysis.setAnalyzer(cameraExecutor) { imageProxy ->
+                try {
+                    val landmarker = handLandmarker
+                    val mediaImage = imageProxy.toBitmap()
+                    if (landmarker != null) {
+                        val mpImage = BitmapImageBuilder(mediaImage).build()
+                        val timestamp = maxOf(System.currentTimeMillis(), lastDetectionTime + 1)
+                        lastDetectionTime = timestamp
+                        landmarker.detectAsync(mpImage, timestamp)
+                    }
+                } catch (error: Exception) {
+                    runOnUiThread {
+                        statusText.text = "Frame processing error: ${error.localizedMessage}"
+                    }
+                } finally {
+                    imageProxy.close()
+                }
+            }
             try {
                 cameraProvider.unbindAll()
                 cameraProvider.bindToLifecycle(
                     this,
                     CameraSelector.DEFAULT_FRONT_CAMERA,
-                    preview
+                    preview,
+                    analysis
                 )
-                statusText.text = "AirMouse AI • Front camera active"
+                statusText.text = "AirMouse AI • Camera and hand tracker active"
             } catch (error: Exception) {
                 statusText.text = "Unable to start camera: ${error.localizedMessage}"
             }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        handLandmarker?.close()
+        cameraExecutor.shutdown()
+    }
+}
+
+private class LandmarkOverlay(context: android.content.Context) : View(context) {
+    private val pointPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(0, 255, 170)
+        style = Paint.Style.FILL
+    }
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(0, 210, 255)
+        strokeWidth = 5f
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    @Volatile private var landmarks: List<Pair<Float, Float>> = emptyList()
+
+    fun setLandmarks(points: List<Pair<Float, Float>>) {
+        landmarks = points
+        postInvalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val points = landmarks
+        if (points.isEmpty()) return
+
+        // MediaPipe's 21-point hand layout, drawn as connected finger bones.
+        val connections = arrayOf(
+            intArrayOf(0, 1, 2, 3, 4),
+            intArrayOf(0, 5, 6, 7, 8),
+            intArrayOf(5, 9, 10, 11, 12),
+            intArrayOf(9, 13, 14, 15, 16),
+            intArrayOf(13, 17, 18, 19, 20),
+            intArrayOf(0, 17)
+        )
+        fun px(index: Int) = points[index].first * width
+        fun py(index: Int) = points[index].second * height
+
+        connections.forEach { chain ->
+            for (i in 0 until chain.size - 1) {
+                val a = chain[i]
+                val b = chain[i + 1]
+                if (a < points.size && b < points.size) {
+                    canvas.drawLine(px(a), py(a), px(b), py(b), linePaint)
+                }
+            }
+        }
+        points.forEach { point ->
+            canvas.drawCircle(point.first * width, point.second * height, 8f, pointPaint)
+        }
     }
 }
