@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Matrix
 import android.os.Bundle
 import android.view.View
 import android.widget.FrameLayout
@@ -24,6 +25,7 @@ import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : ComponentActivity() {
     private lateinit var previewView: PreviewView
@@ -32,6 +34,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var cameraExecutor: ExecutorService
     private var handLandmarker: HandLandmarker? = null
     private var lastDetectionTime = 0L
+    private val firstFrameReported = AtomicBoolean(false)
 
     private val cameraPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -130,9 +133,24 @@ class MainActivity : ComponentActivity() {
             analysis.setAnalyzer(cameraExecutor) { imageProxy ->
                 try {
                     val landmarker = handLandmarker
-                    val mediaImage = imageProxy.toBitmap()
-                    if (landmarker != null) {
-                        val mpImage = BitmapImageBuilder(mediaImage).build()
+                    if (landmarker == null) {
+                        runOnUiThread {
+                            statusText.text = "Hand tracker is not loaded. Check model loading error."
+                        }
+                    } else {
+                        // Rotate CameraX frames into upright portrait orientation before detection.
+                        val sourceBitmap = imageProxy.toBitmap()
+                        val rotation = imageProxy.imageInfo.rotationDegrees
+                        val uprightBitmap = if (rotation != 0) {
+                            val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
+                            Bitmap.createBitmap(sourceBitmap, 0, 0, sourceBitmap.width, sourceBitmap.height, matrix, true)
+                        } else {
+                            sourceBitmap
+                        }
+                        if (firstFrameReported.compareAndSet(false, true)) {
+                            runOnUiThread { statusText.text = "Camera frames received • Detecting hand…" }
+                        }
+                        val mpImage = BitmapImageBuilder(uprightBitmap).build()
                         val timestamp = maxOf(System.currentTimeMillis(), lastDetectionTime + 1)
                         lastDetectionTime = timestamp
                         landmarker.detectAsync(mpImage, timestamp)
@@ -153,7 +171,7 @@ class MainActivity : ComponentActivity() {
                     preview,
                     analysis
                 )
-                statusText.text = "AirMouse AI • Camera and hand tracker active"
+                statusText.text = "Camera active • Waiting for hand detection…"
             } catch (error: Exception) {
                 statusText.text = "Unable to start camera: ${error.localizedMessage}"
             }
