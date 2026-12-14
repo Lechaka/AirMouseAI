@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.os.Bundle
 import android.view.View
