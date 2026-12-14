@@ -14,8 +14,8 @@ import android.view.View
 import android.view.WindowManager
 
 /**
- * Draws a system-wide pointer and converts a thumb/index pinch into a tap.
- * Android requires the user to enable this service explicitly in Accessibility settings.
+ * Draws a system-wide pointer and translates hand movement into system gestures.
+ * Pinch = tap. A deliberate vertical finger movement = scroll swipe.
  */
 class AirMouseAccessibilityService : AccessibilityService() {
     private lateinit var windowManager: WindowManager
@@ -23,6 +23,9 @@ class AirMouseAccessibilityService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastPinching = false
     private var lastClickAt = 0L
+    private var lastScrollAt = 0L
+    private var previousX = Float.NaN
+    private var previousY = Float.NaN
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -38,9 +41,7 @@ class AirMouseAccessibilityService : AccessibilityService() {
                     WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = Gravity.TOP or Gravity.START
-            }
+            ).apply { gravity = Gravity.TOP or Gravity.START }
             windowManager.addView(pointerView, params)
         }
     }
@@ -49,14 +50,29 @@ class AirMouseAccessibilityService : AccessibilityService() {
         mainHandler.post {
             val view = pointerView ?: return@post
             val metrics = resources.displayMetrics
-            val x = (normalizedX.coerceIn(0f, 1f) * metrics.widthPixels)
-            val y = (normalizedY.coerceIn(0f, 1f) * metrics.heightPixels)
+            val x = normalizedX.coerceIn(0f, 1f) * metrics.widthPixels
+            val y = normalizedY.coerceIn(0f, 1f) * metrics.heightPixels
             view.setPointer(x, y)
+
             val now = System.currentTimeMillis()
             if (pinching && !lastPinching && now - lastClickAt > 350L) {
                 lastClickAt = now
                 performTap(x, y)
+            } else if (!pinching && !lastPinching &&
+                !previousY.isNaN() && now - lastScrollAt > 650L
+            ) {
+                val deltaY = y - previousY
+                val deltaX = x - previousX
+                // Ignore diagonal movement and small tracking noise.
+                if (kotlin.math.abs(deltaY) > metrics.heightPixels * 0.12f &&
+                    kotlin.math.abs(deltaY) > kotlin.math.abs(deltaX) * 1.35f
+                ) {
+                    lastScrollAt = now
+                    performSwipe(previousX, previousY, x, y)
+                }
             }
+            previousX = x
+            previousY = y
             lastPinching = pinching
         }
     }
@@ -69,8 +85,20 @@ class AirMouseAccessibilityService : AccessibilityService() {
         dispatchGesture(gesture, null, null)
     }
 
-    override fun onAccessibilityEvent(event: android.view.accessibility.AccessibilityEvent?) = Unit
+    private fun performSwipe(startX: Float, startY: Float, endX: Float, endY: Float) {
+        val path = Path().apply {
+            moveTo(startX.coerceIn(2f, resources.displayMetrics.widthPixels - 2f),
+                startY.coerceIn(2f, resources.displayMetrics.heightPixels - 2f))
+            lineTo(endX.coerceIn(2f, resources.displayMetrics.widthPixels - 2f),
+                endY.coerceIn(2f, resources.displayMetrics.heightPixels - 2f))
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 420L))
+            .build()
+        dispatchGesture(gesture, null, null)
+    }
 
+    override fun onAccessibilityEvent(event: android.view.accessibility.AccessibilityEvent?) = Unit
     override fun onInterrupt() = Unit
 
     override fun onDestroy() {
@@ -110,11 +138,9 @@ class AirMouseAccessibilityService : AccessibilityService() {
 
     companion object {
         @Volatile private var instance: AirMouseAccessibilityService? = null
-
         fun updateFromHand(x: Float, y: Float, pinching: Boolean) {
             instance?.updatePointer(x, y, pinching)
         }
-
         fun isRunning(): Boolean = instance != null
     }
 }
