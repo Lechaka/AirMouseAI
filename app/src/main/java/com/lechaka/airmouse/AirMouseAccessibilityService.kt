@@ -24,8 +24,8 @@ class AirMouseAccessibilityService : AccessibilityService() {
     private var lastPinching = false
     private var lastClickAt = 0L
     private var lastScrollAt = 0L
-    private var previousX = Float.NaN
-    private var previousY = Float.NaN
+    private var scrollAnchorX = Float.NaN
+    private var scrollAnchorY = Float.NaN
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -58,21 +58,29 @@ class AirMouseAccessibilityService : AccessibilityService() {
             if (pinching && !lastPinching && now - lastClickAt > 350L) {
                 lastClickAt = now
                 performTap(x, y)
-            } else if (!pinching && !lastPinching &&
-                !previousY.isNaN() && now - lastScrollAt > 650L
-            ) {
-                val deltaY = y - previousY
-                val deltaX = x - previousX
-                // Ignore diagonal movement and small tracking noise.
-                if (kotlin.math.abs(deltaY) > metrics.heightPixels * 0.12f &&
-                    kotlin.math.abs(deltaY) > kotlin.math.abs(deltaX) * 1.35f
-                ) {
-                    lastScrollAt = now
-                    performSwipe(previousX, previousY, x, y)
+                scrollAnchorX = Float.NaN
+                scrollAnchorY = Float.NaN
+            } else if (!pinching && !lastPinching) {
+                if (scrollAnchorY.isNaN()) {
+                    scrollAnchorX = x
+                    scrollAnchorY = y
+                } else if (now - lastScrollAt > 650L) {
+                    val deltaY = y - scrollAnchorY
+                    val deltaX = x - scrollAnchorX
+                    // Accumulate movement from an anchor so normal camera frames can be small.
+                    if (kotlin.math.abs(deltaY) > metrics.heightPixels * 0.12f &&
+                        kotlin.math.abs(deltaY) > kotlin.math.abs(deltaX) * 1.35f
+                    ) {
+                        lastScrollAt = now
+                        performSwipe(scrollAnchorX, scrollAnchorY, x, y)
+                        scrollAnchorX = x
+                        scrollAnchorY = y
+                    }
                 }
+            } else if (pinching) {
+                scrollAnchorX = x
+                scrollAnchorY = y
             }
-            previousX = x
-            previousY = y
             lastPinching = pinching
         }
     }
