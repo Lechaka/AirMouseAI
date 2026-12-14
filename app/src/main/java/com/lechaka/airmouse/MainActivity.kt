@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
+import android.provider.Settings
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -92,10 +94,17 @@ class MainActivity : ComponentActivity() {
             text = "Copy report"
             setOnClickListener { copyDiagnosticReport() }
         }
+        val accessibilityButton = Button(this).apply {
+            text = "Enable mouse"
+            setOnClickListener {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+        }
         val controls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(diagnosticsButton, LinearLayout.LayoutParams(0, -2, 1f))
             addView(copyButton, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(accessibilityButton, LinearLayout.LayoutParams(0, -2, 1f))
         }
         val topPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -156,11 +165,27 @@ class MainActivity : ComponentActivity() {
             Pair(1f - it.x(), it.y())
         } ?: emptyList()
 
-        val pointing = result.landmarks().firstOrNull()?.let { hand ->
-            hand.size > 8 && hand[8].y() < hand[6].y()
-        } == true
+        val hand = result.landmarks().firstOrNull()
+        val pointing = hand?.let { it.size > 8 && it[8].y() < it[6].y() } == true
+        if (hand != null && points.size > 8) {
+            val thumbTip = hand[4]
+            val indexTip = hand[8]
+            val pinchDistance = kotlin.math.sqrt(
+                (thumbTip.x() - indexTip.x()) * (thumbTip.x() - indexTip.x()) +
+                    (thumbTip.y() - indexTip.y()) * (thumbTip.y() - indexTip.y())
+            )
+            // Coordinates match the mirrored selfie preview used by the landmark overlay.
+            AirMouseAccessibilityService.updateFromHand(
+                points[8].first,
+                points[8].second,
+                pinchDistance < 0.055f
+            )
+        }
 
         recordDiagnostic("HAND DETECTION", if (points.isEmpty()) "Frame processed; no hand found" else "Hand detected; " + points.size + " landmarks received")
+        if (points.isNotEmpty() && !AirMouseAccessibilityService.isRunning()) {
+            recordDiagnostic("MOUSE CONTROL", "Accessibility service is not enabled; tap Enable mouse")
+        }
         runOnUiThread {
             landmarkOverlay.setLandmarks(points)
             statusText.text = when {
