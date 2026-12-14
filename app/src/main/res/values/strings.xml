@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">AirMouse AI</string>
+    <string name="accessibility_service_description">Allows AirMouse AI to display a hand-controlled pointer and perform taps using gestures.</string>
+</resources>
