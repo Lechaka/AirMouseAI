@@ -2,6 +2,8 @@ package com.lechaka.airmouse
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -10,6 +12,9 @@ import android.graphics.Matrix
 import android.os.Bundle
 import android.view.View
 import android.widget.FrameLayout
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
@@ -27,10 +32,17 @@ import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     private lateinit var previewView: PreviewView
     private lateinit var statusText: TextView
+    private lateinit var diagnosticsText: TextView
+    private lateinit var diagnosticsPanel: ScrollView
+    private val diagnosticLog = mutableListOf<String>()
+    private var lastFrameError = ""
     private lateinit var landmarkOverlay: LandmarkOverlay
     private lateinit var cameraExecutor: ExecutorService
     private var handLandmarker: HandLandmarker? = null
@@ -59,12 +71,46 @@ class MainActivity : ComponentActivity() {
             setBackgroundColor(0xCC101820.toInt())
         }
 
+        diagnosticsText = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setPadding(16, 12, 16, 12)
+            text = "No diagnostic events yet."
+        }
+        diagnosticsPanel = ScrollView(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(0xEE101820.toInt())
+            addView(diagnosticsText)
+        }
+        val diagnosticsButton = Button(this).apply {
+            text = "Diagnostics"
+            setOnClickListener {
+                diagnosticsPanel.visibility = if (diagnosticsPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            }
+        }
+        val copyButton = Button(this).apply {
+            text = "Copy report"
+            setOnClickListener { copyDiagnosticReport() }
+        }
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(diagnosticsButton, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(copyButton, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        val topPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(statusText, LinearLayout.LayoutParams(-1, -2))
+            addView(controls, LinearLayout.LayoutParams(-1, -2))
+            addView(diagnosticsPanel, LinearLayout.LayoutParams(-1, 420))
+        }
         val root = FrameLayout(this)
         root.addView(previewView, FrameLayout.LayoutParams(-1, -1))
         root.addView(landmarkOverlay, FrameLayout.LayoutParams(-1, -1))
-        root.addView(statusText, FrameLayout.LayoutParams(-1, FrameLayout.LayoutParams.WRAP_CONTENT))
+        root.addView(topPanel, FrameLayout.LayoutParams(-1, -2))
         setContentView(root)
 
+        recordDiagnostic("APP", "AirMouse AI started")
+        recordDiagnostic("DEVICE", "Android SDK " + android.os.Build.VERSION.SDK_INT + "; " + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL)
         setupHandLandmarker()
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
@@ -93,11 +139,14 @@ class MainActivity : ComponentActivity() {
                     runOnUiThread {
                         statusText.text = "Hand tracker error: ${error.message}"
                     }
+                    recordFailure("MEDIAPIPE", error)
                 }
                 .build()
             handLandmarker = HandLandmarker.createFromOptions(this, options)
+            recordDiagnostic("MODEL", "Hand Landmarker model loaded successfully")
         } catch (error: Exception) {
             statusText.text = "Could not load hand model: ${error.localizedMessage}"
+            recordFailure("MODEL LOAD", error)
         }
     }
 
@@ -111,6 +160,7 @@ class MainActivity : ComponentActivity() {
             hand.size > 8 && hand[8].y() < hand[6].y()
         } == true
 
+        recordDiagnostic("HAND DETECTION", if (points.isEmpty()) "Frame processed; no hand found" else "Hand detected; " + points.size + " landmarks received")
         runOnUiThread {
             landmarkOverlay.setLandmarks(points)
             statusText.text = when {
@@ -124,7 +174,9 @@ class MainActivity : ComponentActivity() {
     private fun startCamera() {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
         cameraProviderFuture.addListener({
+            try {
             val cameraProvider = cameraProviderFuture.get()
+            recordDiagnostic("CAMERA", "Camera provider initialized")
             val preview = Preview.Builder().build().also {
                 it.surfaceProvider = previewView.surfaceProvider
             }
@@ -150,6 +202,7 @@ class MainActivity : ComponentActivity() {
                         }
                         if (firstFrameReported.compareAndSet(false, true)) {
                             runOnUiThread { statusText.text = "Camera frames received • Detecting hand…" }
+                            recordDiagnostic("CAMERA FRAMES", "First frame received; rotation=" + rotation + " degrees; size=" + uprightBitmap.width + "x" + uprightBitmap.height)
                         }
                         val mpImage = BitmapImageBuilder(uprightBitmap).build()
                         val timestamp = maxOf(System.currentTimeMillis(), lastDetectionTime + 1)
@@ -159,6 +212,11 @@ class MainActivity : ComponentActivity() {
                 } catch (error: Exception) {
                     runOnUiThread {
                         statusText.text = "Frame processing error: ${error.localizedMessage}"
+                    }
+                    val signature = error.javaClass.simpleName + ": " + error.localizedMessage
+                    if (signature != lastFrameError) {
+                        lastFrameError = signature
+                        recordFailure("FRAME PROCESSING", error)
                     }
                 } finally {
                     imageProxy.close()
@@ -173,10 +231,42 @@ class MainActivity : ComponentActivity() {
                     analysis
                 )
                 statusText.text = "Camera active • Waiting for hand detection…"
+                recordDiagnostic("CAMERA", "Front camera bound to lifecycle successfully")
             } catch (error: Exception) {
                 statusText.text = "Unable to start camera: ${error.localizedMessage}"
+                recordFailure("CAMERA BIND", error)
+            }
+            } catch (error: Exception) {
+                statusText.text = "Camera initialization failed: ${error.localizedMessage}"
+                recordFailure("CAMERA INITIALIZATION", error)
             }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+
+    private fun recordDiagnostic(stage: String, detail: String) {
+        val time = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
+        synchronized(diagnosticLog) {
+            diagnosticLog.add("[$time] [$stage] $detail")
+            if (diagnosticLog.size > 150) diagnosticLog.removeAt(0)
+        }
+        runOnUiThread {
+            synchronized(diagnosticLog) {
+                diagnosticsText.text = diagnosticLog.joinToString("\n")
+            }
+        }
+    }
+
+    private fun recordFailure(stage: String, error: Throwable) {
+        val details = error.javaClass.name + ": " + (error.localizedMessage ?: "No message") + "\n" + error.stackTraceToString()
+        recordDiagnostic("$stage ERROR", details)
+    }
+
+    private fun copyDiagnosticReport() {
+        val report = synchronized(diagnosticLog) { diagnosticLog.joinToString("\n\n") }
+        val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("AirMouse AI diagnostic report", report))
+        statusText.text = "Diagnostic report copied to clipboard"
     }
 
     override fun onDestroy() {
