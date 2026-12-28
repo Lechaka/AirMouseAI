@@ -22,6 +22,7 @@ class AirMouseAccessibilityService : AccessibilityService() {
     private var pointerView: PointerView? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val gestureStateMachine = GestureStateMachine()
+    private val coordinateMapper = CursorCoordinateMapper()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -45,29 +46,45 @@ class AirMouseAccessibilityService : AccessibilityService() {
     fun updatePointer(normalizedX: Float, normalizedY: Float, pinching: Boolean, fist: Boolean) {
         mainHandler.post {
             val view = pointerView ?: return@post
-            val metrics = resources.displayMetrics
-            val x = normalizedX.coerceIn(0f, 1f) * metrics.widthPixels
-            val y = normalizedY.coerceIn(0f, 1f) * metrics.heightPixels
-            view.setPointer(x, y)
+            val width = view.width
+            val height = view.height
+            if (width <= 0 || height <= 0) return@post
 
-            gestureStateMachine.process(
-                normalizedX.coerceIn(0f, 1f),
-                normalizedY.coerceIn(0f, 1f),
+            val x = normalizedX.coerceIn(0f, 1f)
+            val y = normalizedY.coerceIn(0f, 1f)
+            val cursorPoint = coordinateMapper.map(x, y, width, height)
+            view.setPointer(cursorPoint.x, cursorPoint.y)
+
+            val actions = gestureStateMachine.process(
+                x,
+                y,
                 pinching,
                 fist,
                 System.currentTimeMillis()
-            ).forEach { action ->
+            )
+            val screenOffset = IntArray(2)
+            view.getLocationOnScreen(screenOffset)
+
+            actions.forEach { action ->
                 when (action) {
                     is GestureStateMachine.Action.Tap -> performTap(
-                        action.x * metrics.widthPixels,
-                        action.y * metrics.heightPixels
+                        cursorPoint.x + screenOffset[0],
+                        cursorPoint.y + screenOffset[1]
                     )
-                    is GestureStateMachine.Action.Swipe -> performSwipe(
-                        action.startX * metrics.widthPixels,
-                        action.startY * metrics.heightPixels,
-                        action.endX * metrics.widthPixels,
-                        action.endY * metrics.heightPixels
-                    )
+                    is GestureStateMachine.Action.Swipe -> {
+                        val start = coordinateMapper.mapNormalized(
+                            action.startX, action.startY, width, height
+                        )
+                        val end = coordinateMapper.mapNormalized(
+                            action.endX, action.endY, width, height
+                        )
+                        performSwipe(
+                            start.x + screenOffset[0],
+                            start.y + screenOffset[1],
+                            end.x + screenOffset[0],
+                            end.y + screenOffset[1]
+                        )
+                    }
                     GestureStateMachine.Action.Back -> performGlobalAction(GLOBAL_ACTION_BACK)
                 }
             }
@@ -75,7 +92,11 @@ class AirMouseAccessibilityService : AccessibilityService() {
     }
 
     fun onHandLost() {
-        mainHandler.post { gestureStateMachine.onHandLost() }
+        mainHandler.post {
+            gestureStateMachine.onHandLost()
+            coordinateMapper.reset()
+            pointerView?.hidePointer()
+        }
     }
 
     private fun performTap(x: Float, y: Float) {
@@ -87,11 +108,16 @@ class AirMouseAccessibilityService : AccessibilityService() {
     }
 
     private fun performSwipe(startX: Float, startY: Float, endX: Float, endY: Float) {
-        val width = resources.displayMetrics.widthPixels
-        val height = resources.displayMetrics.heightPixels
+        val display = resources.displayMetrics
         val path = Path().apply {
-            moveTo(startX.coerceIn(2f, width - 2f), startY.coerceIn(2f, height - 2f))
-            lineTo(endX.coerceIn(2f, width - 2f), endY.coerceIn(2f, height - 2f))
+            moveTo(
+                startX.coerceIn(2f, (display.widthPixels - 2).coerceAtLeast(2).toFloat()),
+                startY.coerceIn(2f, (display.heightPixels - 2).coerceAtLeast(2).toFloat())
+            )
+            lineTo(
+                endX.coerceIn(2f, (display.widthPixels - 2).coerceAtLeast(2).toFloat()),
+                endY.coerceIn(2f, (display.heightPixels - 2).coerceAtLeast(2).toFloat())
+            )
         }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, 420L))
@@ -109,6 +135,7 @@ class AirMouseAccessibilityService : AccessibilityService() {
             }
             pointerView = null
             gestureStateMachine.onHandLost()
+            coordinateMapper.reset()
         }
         if (instance === this) instance = null
         super.onDestroy()
@@ -126,6 +153,12 @@ class AirMouseAccessibilityService : AccessibilityService() {
         fun setPointer(x: Float, y: Float) {
             pointerX = x
             pointerY = y
+            invalidate()
+        }
+
+        fun hidePointer() {
+            pointerX = -100f
+            pointerY = -100f
             invalidate()
         }
 
