@@ -9,13 +9,15 @@ import kotlin.math.abs
 internal class GestureStateMachine(
     private val pinchConfirmFrames: Int = 2,
     private val backHoldMs: Long = 900L,
+    private val dwellToArmMs: Long = 500L,
+    private val dwellStabilityRadius: Float = 0.025f,
     private val clickCooldownMs: Long = 350L,
     private val scrollCooldownMs: Long = 650L,
     private val backCooldownMs: Long = 1400L,
     private val scrollThreshold: Float = 0.10f,
     private val axisDominance: Float = 1.30f
 ) {
-    enum class State { IDLE, TRACKING, PINCH_CANDIDATE, FIST_DWELL, COOLDOWN }
+    enum class State { IDLE, DWELL, ARMED, TRACKING, PINCH_CANDIDATE, FIST_DWELL, COOLDOWN }
 
     sealed class Action {
         data class Tap(val x: Float, val y: Float) : Action()
@@ -30,6 +32,7 @@ internal class GestureStateMachine(
     private var pinchFired = false
     private var fistStartedAt = 0L
     private var backFired = false
+    private var dwellStartedAt = 0L
     private var lastClickAt = 0L
     private var lastScrollAt = 0L
     private var lastBackAt = 0L
@@ -38,12 +41,11 @@ internal class GestureStateMachine(
     private var anchorY = Float.NaN
 
     fun process(x: Float, y: Float, pinching: Boolean, fist: Boolean, now: Long): List<Action> {
-        if (state == State.IDLE) state = State.TRACKING
+        if (state == State.IDLE) beginDwell(x, y, now)
 
         if (state == State.COOLDOWN) {
             if (now - lastActionAt < scrollCooldownMs) return emptyList()
-            state = State.TRACKING
-            setAnchor(x, y)
+            beginDwell(x, y, now)
         }
 
         // Fist has priority over pinch and movement. Back fires once per hold.
@@ -65,10 +67,9 @@ internal class GestureStateMachine(
             }
             return emptyList()
         } else if (state == State.FIST_DWELL) {
-            state = State.TRACKING
+            beginDwell(x, y, now)
             fistStartedAt = 0L
             backFired = false
-            setAnchor(x, y)
         }
 
         if (pinching) {
@@ -91,15 +92,28 @@ internal class GestureStateMachine(
             }
             return emptyList()
         } else if (state == State.PINCH_CANDIDATE) {
-            state = State.TRACKING
             pinchFrames = 0
             pinchFired = false
-            setAnchor(x, y)
+            beginDwell(x, y, now)
             return emptyList()
         }
 
-        if (anchorX.isNaN() || anchorY.isNaN()) {
-            setAnchor(x, y)
+        // A stable hand position must be held before directional movement is armed.
+        if (state != State.ARMED) {
+            if (anchorX.isNaN() || anchorY.isNaN()) {
+                beginDwell(x, y, now)
+                return emptyList()
+            }
+            val driftX = x - anchorX
+            val driftY = y - anchorY
+            if (abs(driftX) > dwellStabilityRadius || abs(driftY) > dwellStabilityRadius) {
+                beginDwell(x, y, now)
+                return emptyList()
+            }
+            if (now - dwellStartedAt >= dwellToArmMs) {
+                state = State.ARMED
+                setAnchor(x, y)
+            }
             return emptyList()
         }
 
@@ -118,19 +132,25 @@ internal class GestureStateMachine(
             return listOf(action)
         }
 
-        state = State.TRACKING
         return emptyList()
     }
 
-    /** Clear temporal state when tracking loses the hand, preventing stale gestures. */
+    /** Clear temporal gesture state when tracking loses the hand. */
     fun onHandLost() {
         state = State.IDLE
         pinchFrames = 0
         pinchFired = false
         fistStartedAt = 0L
         backFired = false
+        dwellStartedAt = 0L
         anchorX = Float.NaN
         anchorY = Float.NaN
+    }
+
+    private fun beginDwell(x: Float, y: Float, now: Long) {
+        state = State.DWELL
+        dwellStartedAt = now
+        setAnchor(x, y)
     }
 
     private fun setAnchor(x: Float, y: Float) {
