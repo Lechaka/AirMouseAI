@@ -18,7 +18,7 @@ AirMouse AI is an Android hands-free control project built with Kotlin, CameraX,
 
 ## Gesture processing
 
-Raw hand observations are passed through `GestureStateMachine` before any Android action is dispatched. The hand must remain within a small stability radius for 500 ms before directional movement is armed. A deliberate horizontal or vertical wave then triggers one swipe, followed by a cooldown. Pinches require confirmation across consecutive frames, and a fist must be held before Back fires.
+Raw hand observations are mapped into the full-screen accessibility overlay using its measured bounds, then smoothed with an exponential moving average for a steadier cursor. Gesture paths are converted using the overlay's on-screen origin. Tracking loss resets the filter and hides the pointer. Raw hand observations are passed through `GestureStateMachine` before any Android action is dispatched. The hand must remain within a small stability radius for 500 ms before directional movement is armed. A deliberate horizontal or vertical wave then triggers one swipe, followed by a cooldown. Pinches require confirmation across consecutive frames, and a fist must be held before Back fires.
 
 The state machine is Android-independent and has JVM unit tests. The current hand pose classifier is intentionally simple and remains a target for future calibration and improvement.
 
