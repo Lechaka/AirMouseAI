@@ -29,8 +29,8 @@ jobs:
             "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task" \
             --output app/src/main/assets/hand_landmarker.task
           test -s app/src/main/assets/hand_landmarker.task
-      - name: Build debug APK
-        run: gradle assembleDebug
+      - name: Run JVM unit tests and build debug APK
+        run: gradle testDebugUnitTest assembleDebug
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
