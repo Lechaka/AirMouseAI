@@ -83,13 +83,16 @@ internal class GestureStateMachine(
             }
             anchorX = Float.NaN
             anchorY = Float.NaN
-            if (!pinchFired && pinchFrames >= pinchConfirmFrames &&
-                now - lastClickAt >= clickCooldownMs
-            ) {
+
+            // Consume a confirmed pinch even during cooldown. Otherwise a held pinch
+            // could unexpectedly click later when the cooldown expires.
+            if (!pinchFired && pinchFrames >= pinchConfirmFrames) {
                 pinchFired = true
-                lastClickAt = now
-                lastActionAt = now
-                return listOf(Action.Tap(x, y))
+                if (now - lastClickAt >= clickCooldownMs) {
+                    lastClickAt = now
+                    lastActionAt = now
+                    return listOf(Action.Tap(x, y))
+                }
             }
             return emptyList()
         } else if (state == State.PINCH_CANDIDATE) {
