@@ -82,7 +82,11 @@ class AirMouseAccessibilityService : AccessibilityService() {
                             start.x + screenOffset[0],
                             start.y + screenOffset[1],
                             end.x + screenOffset[0],
-                            end.y + screenOffset[1]
+                            end.y + screenOffset[1],
+                            screenOffset[0],
+                            screenOffset[1],
+                            width,
+                            height
                         )
                     }
                     GestureStateMachine.Action.Back -> performGlobalAction(GLOBAL_ACTION_BACK)
@@ -107,17 +111,23 @@ class AirMouseAccessibilityService : AccessibilityService() {
         dispatchGesture(gesture, null, null)
     }
 
-    private fun performSwipe(startX: Float, startY: Float, endX: Float, endY: Float) {
-        val display = resources.displayMetrics
+    private fun performSwipe(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        overlayLeft: Int,
+        overlayTop: Int,
+        overlayWidth: Int,
+        overlayHeight: Int
+    ) {
+        val minX = (overlayLeft + 2).toFloat()
+        val minY = (overlayTop + 2).toFloat()
+        val maxX = (overlayLeft + overlayWidth - 3).coerceAtLeast(overlayLeft + 2).toFloat()
+        val maxY = (overlayTop + overlayHeight - 3).coerceAtLeast(overlayTop + 2).toFloat()
         val path = Path().apply {
-            moveTo(
-                startX.coerceIn(2f, (display.widthPixels - 2).coerceAtLeast(2).toFloat()),
-                startY.coerceIn(2f, (display.heightPixels - 2).coerceAtLeast(2).toFloat())
-            )
-            lineTo(
-                endX.coerceIn(2f, (display.widthPixels - 2).coerceAtLeast(2).toFloat()),
-                endY.coerceIn(2f, (display.heightPixels - 2).coerceAtLeast(2).toFloat())
-            )
+            moveTo(startX.coerceIn(minX, maxX), startY.coerceIn(minY, maxY))
+            lineTo(endX.coerceIn(minX, maxX), endY.coerceIn(minY, maxY))
         }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, 420L))
