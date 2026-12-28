@@ -23,6 +23,7 @@ import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlin.math.sqrt
 
 /**
  * Owns camera analysis independently of MainActivity so hand tracking continues
@@ -57,6 +58,7 @@ class HandTrackingService : LifecycleService() {
             startHandTrackingCamera()
         } catch (error: Exception) {
             Log.e(TAG, "Could not start foreground camera service", error)
+            AirMouseAccessibilityService.notifyHandLost()
             stopSelf()
         }
         return START_STICKY
@@ -111,6 +113,7 @@ class HandTrackingService : LifecycleService() {
                 .setResultListener { result, _ -> processHandResult(result) }
                 .setErrorListener { error ->
                     Log.e(TAG, "MediaPipe error: ${error.message}", error)
+                    AirMouseAccessibilityService.notifyHandLost()
                 }
                 .build()
             handLandmarker = HandLandmarker.createFromOptions(this, options)
@@ -153,6 +156,7 @@ class HandTrackingService : LifecycleService() {
                             if (signature != lastFrameError) {
                                 lastFrameError = signature
                                 Log.e(TAG, "Camera frame processing failed", error)
+                                AirMouseAccessibilityService.notifyHandLost()
                             }
                         } finally {
                             proxy.close()
@@ -167,43 +171,50 @@ class HandTrackingService : LifecycleService() {
                     Log.i(TAG, "Front camera analysis bound to foreground service lifecycle")
                 } catch (error: Exception) {
                     Log.e(TAG, "Could not bind front camera", error)
+                    AirMouseAccessibilityService.notifyHandLost()
                     stopSelf()
                 }
             }, ContextCompat.getMainExecutor(this))
         } catch (error: Exception) {
             Log.e(TAG, "Could not initialize hand tracker", error)
+            AirMouseAccessibilityService.notifyHandLost()
             stopSelf()
         }
     }
 
     private fun processHandResult(result: HandLandmarkerResult) {
-        val hand = result.landmarks().firstOrNull() ?: return
-        if (hand.size <= 8) return
+        val hand = result.landmarks().firstOrNull()
+        if (hand == null || hand.size <= 8) {
+            AirMouseAccessibilityService.notifyHandLost()
+            return
+        }
         val thumb = hand[4]
         val index = hand[8]
         val dx = thumb.x() - index.x()
         val dy = thumb.y() - index.y()
-        val pinchDistance = kotlin.math.sqrt(dx * dx + dy * dy)
+        val pinchDistance = sqrt(dx * dx + dy * dy)
+
         // A sustained closed fist is the deliberate Android Back gesture.
-        // Finger tips sit lower in the image than their PIP joints when folded.
-        val backGesture = listOf(
-            8 to 6,   // index
-            12 to 10, // middle
-            16 to 14, // ring
-            20 to 18  // pinky
+        val fist = listOf(
+            8 to 6,
+            12 to 10,
+            16 to 14,
+            20 to 18
         ).all { (tip, pip) -> hand[tip].y() > hand[pip].y() + 0.015f } &&
             pinchDistance >= 0.055f
 
-        // Match the mirrored selfie coordinates used by the original app.
+        // CameraX analysis frames are not mirrored like a front-camera preview.
+        // Mirror X here so moving the hand right moves the on-screen pointer right.
         AirMouseAccessibilityService.updateFromHand(
             1f - index.x(),
             index.y(),
             pinchDistance < 0.055f,
-            backGesture
+            fist
         )
     }
 
     override fun onDestroy() {
+        AirMouseAccessibilityService.notifyHandLost()
         try {
             cameraProvider?.unbindAll()
         } catch (error: Exception) {

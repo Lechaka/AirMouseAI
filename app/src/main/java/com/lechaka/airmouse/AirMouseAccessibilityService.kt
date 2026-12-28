@@ -12,24 +12,17 @@ import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
-import kotlin.math.abs
 
 /**
  * System-wide hand pointer and gesture actions.
- * Pinch = tap; dominant hand movement = scroll; held fist = Android Back.
+ * GestureStateMachine debounces pinch, deliberate fist holds and directional swipes.
  */
 class AirMouseAccessibilityService : AccessibilityService() {
     private lateinit var windowManager: WindowManager
     private var pointerView: PointerView? = null
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var lastPinching = false
-    private var lastClickAt = 0L
-    private var lastScrollAt = 0L
-    private var scrollAnchorX = Float.NaN
-    private var scrollAnchorY = Float.NaN
-    private var fistStartedAt = 0L
-    private var backTriggeredForFist = false
-    private var lastBackAt = 0L
+    private val gestureStateMachine = GestureStateMachine()
+    private val coordinateMapper = CursorCoordinateMapper()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -50,64 +43,64 @@ class AirMouseAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun updatePointer(normalizedX: Float, normalizedY: Float, pinching: Boolean, backGesture: Boolean) {
+    fun updatePointer(normalizedX: Float, normalizedY: Float, pinching: Boolean, fist: Boolean) {
         mainHandler.post {
             val view = pointerView ?: return@post
-            val metrics = resources.displayMetrics
-            val x = normalizedX.coerceIn(0f, 1f) * metrics.widthPixels
-            val y = normalizedY.coerceIn(0f, 1f) * metrics.heightPixels
-            view.setPointer(x, y)
-            val now = System.currentTimeMillis()
+            val width = view.width
+            val height = view.height
+            if (width <= 0 || height <= 0) return@post
 
-            // A closed fist held steadily invokes Android's system Back action once.
-            if (backGesture) {
-                if (fistStartedAt == 0L) fistStartedAt = now
-                scrollAnchorX = Float.NaN
-                scrollAnchorY = Float.NaN
-                if (!backTriggeredForFist && now - fistStartedAt >= BACK_HOLD_MS &&
-                    now - lastBackAt >= BACK_COOLDOWN_MS
-                ) {
-                    backTriggeredForFist = true
-                    lastBackAt = now
-                    performGlobalAction(GLOBAL_ACTION_BACK)
-                }
-                lastPinching = false
-                return@post
-            } else {
-                fistStartedAt = 0L
-                backTriggeredForFist = false
-            }
+            val x = normalizedX.coerceIn(0f, 1f)
+            val y = normalizedY.coerceIn(0f, 1f)
+            val cursorPoint = coordinateMapper.map(x, y, width, height)
+            view.setPointer(cursorPoint.x, cursorPoint.y)
 
-            if (pinching && !lastPinching && now - lastClickAt > CLICK_COOLDOWN_MS) {
-                lastClickAt = now
-                performTap(x, y)
-                resetScrollAnchor(x, y)
-            } else if (!pinching && !lastPinching) {
-                if (scrollAnchorX.isNaN() || scrollAnchorY.isNaN()) {
-                    resetScrollAnchor(x, y)
-                } else if (now - lastScrollAt >= SCROLL_COOLDOWN_MS) {
-                    val dx = x - scrollAnchorX
-                    val dy = y - scrollAnchorY
-                    val horizontal = abs(dx) >= metrics.widthPixels * SCROLL_THRESHOLD &&
-                        abs(dx) > abs(dy) * AXIS_DOMINANCE
-                    val vertical = abs(dy) >= metrics.heightPixels * SCROLL_THRESHOLD &&
-                        abs(dy) > abs(dx) * AXIS_DOMINANCE
-                    if (horizontal || vertical) {
-                        lastScrollAt = now
-                        performSwipe(scrollAnchorX, scrollAnchorY, x, y)
-                        resetScrollAnchor(x, y)
+            val actions = gestureStateMachine.process(
+                x,
+                y,
+                pinching,
+                fist,
+                System.currentTimeMillis()
+            )
+            val screenOffset = IntArray(2)
+            view.getLocationOnScreen(screenOffset)
+
+            actions.forEach { action ->
+                when (action) {
+                    is GestureStateMachine.Action.Tap -> performTap(
+                        cursorPoint.x + screenOffset[0],
+                        cursorPoint.y + screenOffset[1]
+                    )
+                    is GestureStateMachine.Action.Swipe -> {
+                        val start = coordinateMapper.mapNormalized(
+                            action.startX, action.startY, width, height
+                        )
+                        val end = coordinateMapper.mapNormalized(
+                            action.endX, action.endY, width, height
+                        )
+                        performSwipe(
+                            start.x + screenOffset[0],
+                            start.y + screenOffset[1],
+                            end.x + screenOffset[0],
+                            end.y + screenOffset[1],
+                            screenOffset[0],
+                            screenOffset[1],
+                            width,
+                            height
+                        )
                     }
+                    GestureStateMachine.Action.Back -> performGlobalAction(GLOBAL_ACTION_BACK)
                 }
-            } else if (pinching) {
-                resetScrollAnchor(x, y)
             }
-            lastPinching = pinching
         }
     }
 
-    private fun resetScrollAnchor(x: Float, y: Float) {
-        scrollAnchorX = x
-        scrollAnchorY = y
+    fun onHandLost() {
+        mainHandler.post {
+            gestureStateMachine.onHandLost()
+            coordinateMapper.reset()
+            pointerView?.hidePointer()
+        }
     }
 
     private fun performTap(x: Float, y: Float) {
@@ -118,12 +111,23 @@ class AirMouseAccessibilityService : AccessibilityService() {
         dispatchGesture(gesture, null, null)
     }
 
-    private fun performSwipe(startX: Float, startY: Float, endX: Float, endY: Float) {
-        val width = resources.displayMetrics.widthPixels
-        val height = resources.displayMetrics.heightPixels
+    private fun performSwipe(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        overlayLeft: Int,
+        overlayTop: Int,
+        overlayWidth: Int,
+        overlayHeight: Int
+    ) {
+        val minX = (overlayLeft + 2).toFloat()
+        val minY = (overlayTop + 2).toFloat()
+        val maxX = (overlayLeft + overlayWidth - 3).coerceAtLeast(overlayLeft + 2).toFloat()
+        val maxY = (overlayTop + overlayHeight - 3).coerceAtLeast(overlayTop + 2).toFloat()
         val path = Path().apply {
-            moveTo(startX.coerceIn(2f, width - 2f), startY.coerceIn(2f, height - 2f))
-            lineTo(endX.coerceIn(2f, width - 2f), endY.coerceIn(2f, height - 2f))
+            moveTo(startX.coerceIn(minX, maxX), startY.coerceIn(minY, maxY))
+            lineTo(endX.coerceIn(minX, maxX), endY.coerceIn(minY, maxY))
         }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, 420L))
@@ -140,6 +144,8 @@ class AirMouseAccessibilityService : AccessibilityService() {
                 try { windowManager.removeView(view) } catch (_: Exception) { }
             }
             pointerView = null
+            gestureStateMachine.onHandLost()
+            coordinateMapper.reset()
         }
         if (instance === this) instance = null
         super.onDestroy()
@@ -160,6 +166,12 @@ class AirMouseAccessibilityService : AccessibilityService() {
             invalidate()
         }
 
+        fun hidePointer() {
+            pointerX = -100f
+            pointerY = -100f
+            invalidate()
+        }
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             if (pointerX < 0f || pointerY < 0f) return
@@ -170,17 +182,16 @@ class AirMouseAccessibilityService : AccessibilityService() {
     }
 
     companion object {
-        private const val CLICK_COOLDOWN_MS = 350L
-        private const val SCROLL_COOLDOWN_MS = 650L
-        private const val BACK_HOLD_MS = 900L
-        private const val BACK_COOLDOWN_MS = 1400L
-        private const val SCROLL_THRESHOLD = 0.10f
-        private const val AXIS_DOMINANCE = 1.30f
-
         @Volatile private var instance: AirMouseAccessibilityService? = null
-        fun updateFromHand(x: Float, y: Float, pinching: Boolean, backGesture: Boolean) {
-            instance?.updatePointer(x, y, pinching, backGesture)
+
+        fun updateFromHand(x: Float, y: Float, pinching: Boolean, fist: Boolean) {
+            instance?.updatePointer(x, y, pinching, fist)
         }
+
+        fun notifyHandLost() {
+            instance?.onHandLost()
+        }
+
         fun isRunning(): Boolean = instance != null
     }
 }
