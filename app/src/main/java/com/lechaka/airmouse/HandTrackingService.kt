@@ -23,6 +23,7 @@ import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlin.math.sqrt
 
 /**
  * Owns camera analysis independently of MainActivity so hand tracking continues
@@ -34,6 +35,23 @@ class HandTrackingService : LifecycleService() {
     private lateinit var cameraExecutor: ExecutorService
     private var lastTimestamp = 0L
     private var lastFrameError = ""
+
+    // Adaptive low-pass filtering: suppresses tiny landmark jitter while
+    // allowing faster hand movements to move the pointer more responsively.
+    private var filteredX = Float.NaN
+    private var filteredY = Float.NaN
+
+    // Gesture hysteresis and short temporal confirmation prevent one-frame
+    // landmark noise from generating clicks or switching modes.
+    private var pinching = false
+    private var pinchFrames = 0
+    private var pinchReleaseFrames = 0
+    private var scrolling = false
+    private var scrollFrames = 0
+    private var scrollReleaseFrames = 0
+    private var backGesture = false
+    private var backFrames = 0
+    private var backReleaseFrames = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -110,7 +128,7 @@ class HandTrackingService : LifecycleService() {
                 .setMinTrackingConfidence(0.5f)
                 .setResultListener { result, _ -> processHandResult(result) }
                 .setErrorListener { error ->
-                    Log.e(TAG, "MediaPipe error: ${error.message}", error)
+                    Log.e(TAG, "MediaPipe error: " + error.message, error)
                 }
                 .build()
             handLandmarker = HandLandmarker.createFromOptions(this, options)
@@ -178,28 +196,95 @@ class HandTrackingService : LifecycleService() {
 
     private fun processHandResult(result: HandLandmarkerResult) {
         val hand = result.landmarks().firstOrNull() ?: return
-        if (hand.size <= 8) return
+        if (hand.size <= 20) return
+
         val thumb = hand[4]
         val index = hand[8]
         val dx = thumb.x() - index.x()
         val dy = thumb.y() - index.y()
-        val pinchDistance = kotlin.math.sqrt(dx * dx + dy * dy)
-        // A sustained closed fist is the deliberate Android Back gesture.
-        // Finger tips sit lower in the image than their PIP joints when folded.
-        val backGesture = listOf(
-            8 to 6,   // index
-            12 to 10, // middle
-            16 to 14, // ring
-            20 to 18  // pinky
-        ).all { (tip, pip) -> hand[tip].y() > hand[pip].y() + 0.015f } &&
-            pinchDistance >= 0.055f
+        val pinchDistance = sqrt(dx * dx + dy * dy)
 
-        // Match the mirrored selfie coordinates used by the original app.
+        // Normalize pinch distance against palm length so the pinch works at
+        // different camera distances and with different hand sizes.
+        val wrist = hand[0]
+        val middleMcp = hand[9]
+        val palmX = wrist.x() - middleMcp.x()
+        val palmY = wrist.y() - middleMcp.y()
+        val palmScale = sqrt(palmX * palmX + palmY * palmY).coerceAtLeast(0.04f)
+        val pinchRatio = pinchDistance / palmScale
+
+        fun extended(tip: Int, pip: Int): Boolean =
+            hand[tip].y() < hand[pip].y() - 0.015f
+
+        fun folded(tip: Int, pip: Int): Boolean =
+            hand[tip].y() > hand[pip].y() + 0.005f
+
+        val rawPinch = if (pinching) pinchRatio < PINCH_RELEASE_RATIO
+                       else pinchRatio < PINCH_START_RATIO
+
+        val rawScroll = extended(8, 6) && extended(12, 10) &&
+            folded(16, 14) && folded(20, 18) && !rawPinch
+
+        val rawBack = folded(8, 6) && folded(12, 10) &&
+            folded(16, 14) && folded(20, 18) &&
+            pinchRatio > BACK_PINCH_MIN_RATIO
+
+        // Require two consecutive frames to enter a gesture and two to release.
+        if (rawPinch) {
+            pinchFrames++
+            pinchReleaseFrames = 0
+            if (pinchFrames >= GESTURE_CONFIRM_FRAMES) pinching = true
+        } else {
+            pinchReleaseFrames++
+            pinchFrames = 0
+            if (pinchReleaseFrames >= GESTURE_CONFIRM_FRAMES) pinching = false
+        }
+
+        if (rawScroll && !pinching) {
+            scrollFrames++
+            scrollReleaseFrames = 0
+            if (scrollFrames >= GESTURE_CONFIRM_FRAMES) scrolling = true
+        } else {
+            scrollReleaseFrames++
+            scrollFrames = 0
+            if (scrollReleaseFrames >= GESTURE_CONFIRM_FRAMES) scrolling = false
+        }
+
+        if (rawBack && !pinching && !scrolling) {
+            backFrames++
+            backReleaseFrames = 0
+            if (backFrames >= GESTURE_CONFIRM_FRAMES) backGesture = true
+        } else {
+            backReleaseFrames++
+            backFrames = 0
+            if (backReleaseFrames >= GESTURE_CONFIRM_FRAMES) backGesture = false
+        }
+
+        // Mirror selfie-camera X, then apply adaptive smoothing and a tiny
+        // dead zone to stop the cursor trembling when the hand is held still.
+        val rawX = 1f - index.x()
+        val rawY = index.y()
+        if (filteredX.isNaN() || filteredY.isNaN()) {
+            filteredX = rawX
+            filteredY = rawY
+        } else {
+            val moveX = rawX - filteredX
+            val moveY = rawY - filteredY
+            val movement = sqrt(moveX * moveX + moveY * moveY)
+            if (movement >= POINTER_DEAD_ZONE) {
+                val alpha = (BASE_SMOOTHING + movement * SPEED_RESPONSE)
+                    .coerceIn(BASE_SMOOTHING, MAX_SMOOTHING)
+                filteredX += moveX * alpha
+                filteredY += moveY * alpha
+            }
+        }
+
         AirMouseAccessibilityService.updateFromHand(
-            1f - index.x(),
-            index.y(),
-            pinchDistance < 0.055f,
-            backGesture
+            filteredX.coerceIn(0f, 1f),
+            filteredY.coerceIn(0f, 1f),
+            pinching,
+            backGesture,
+            scrolling
         )
     }
 
@@ -219,5 +304,13 @@ class HandTrackingService : LifecycleService() {
         private const val TAG = "AirMouseTracking"
         private const val CHANNEL_ID = "airmouse_tracking"
         private const val NOTIFICATION_ID = 4102
+        private const val PINCH_START_RATIO = 0.32f
+        private const val PINCH_RELEASE_RATIO = 0.47f
+        private const val BACK_PINCH_MIN_RATIO = 0.52f
+        private const val GESTURE_CONFIRM_FRAMES = 2
+        private const val POINTER_DEAD_ZONE = 0.0025f
+        private const val BASE_SMOOTHING = 0.18f
+        private const val MAX_SMOOTHING = 0.58f
+        private const val SPEED_RESPONSE = 2.0f
     }
 }
