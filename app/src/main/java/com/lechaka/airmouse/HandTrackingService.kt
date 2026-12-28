@@ -58,6 +58,7 @@ class HandTrackingService : LifecycleService() {
             startHandTrackingCamera()
         } catch (error: Exception) {
             Log.e(TAG, "Could not start foreground camera service", error)
+            AirMouseAccessibilityService.notifyHandLost()
             stopSelf()
         }
         return START_STICKY
@@ -112,6 +113,7 @@ class HandTrackingService : LifecycleService() {
                 .setResultListener { result, _ -> processHandResult(result) }
                 .setErrorListener { error ->
                     Log.e(TAG, "MediaPipe error: ${error.message}", error)
+                    AirMouseAccessibilityService.notifyHandLost()
                 }
                 .build()
             handLandmarker = HandLandmarker.createFromOptions(this, options)
@@ -154,6 +156,7 @@ class HandTrackingService : LifecycleService() {
                             if (signature != lastFrameError) {
                                 lastFrameError = signature
                                 Log.e(TAG, "Camera frame processing failed", error)
+                                AirMouseAccessibilityService.notifyHandLost()
                             }
                         } finally {
                             proxy.close()
@@ -168,11 +171,13 @@ class HandTrackingService : LifecycleService() {
                     Log.i(TAG, "Front camera analysis bound to foreground service lifecycle")
                 } catch (error: Exception) {
                     Log.e(TAG, "Could not bind front camera", error)
+                    AirMouseAccessibilityService.notifyHandLost()
                     stopSelf()
                 }
             }, ContextCompat.getMainExecutor(this))
         } catch (error: Exception) {
             Log.e(TAG, "Could not initialize hand tracker", error)
+            AirMouseAccessibilityService.notifyHandLost()
             stopSelf()
         }
     }
@@ -198,6 +203,8 @@ class HandTrackingService : LifecycleService() {
         ).all { (tip, pip) -> hand[tip].y() > hand[pip].y() + 0.015f } &&
             pinchDistance >= 0.055f
 
+        // CameraX analysis frames are not mirrored like a front-camera preview.
+        // Mirror X here so moving the hand right moves the on-screen pointer right.
         AirMouseAccessibilityService.updateFromHand(
             1f - index.x(),
             index.y(),
@@ -207,6 +214,7 @@ class HandTrackingService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        AirMouseAccessibilityService.notifyHandLost()
         try {
             cameraProvider?.unbindAll()
         } catch (error: Exception) {
