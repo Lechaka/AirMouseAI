@@ -38,6 +38,18 @@ class GestureStateMachineTest {
     }
 
     @Test
+    fun heldPinchDuringClickCooldownDoesNotClickLaterWithoutRelease() {
+        val machine = GestureStateMachine()
+        assertTrue(machine.process(0.5f, 0.5f, true, false, 1_000L).isEmpty())
+        assertTrue(machine.process(0.5f, 0.5f, true, false, 1_016L).single() is GestureStateMachine.Action.Tap)
+
+        assertTrue(machine.process(0.5f, 0.5f, false, false, 1_100L).isEmpty())
+        assertTrue(machine.process(0.5f, 0.5f, true, false, 1_200L).isEmpty())
+        assertTrue(machine.process(0.5f, 0.5f, true, false, 1_216L).isEmpty())
+        assertTrue(machine.process(0.5f, 0.5f, true, false, 1_500L).isEmpty())
+    }
+
+    @Test
     fun fistMustBeHeldForConfiguredDuration() {
         val machine = GestureStateMachine()
         assertTrue(machine.process(0.5f, 0.5f, false, true, 1_000L).isEmpty())
@@ -46,7 +58,19 @@ class GestureStateMachineTest {
     }
 
     @Test
-    fun pinchAndBackRemainAvailableDuringScrollCooldown() {
+    fun backRemainsAvailableDuringScrollCooldown() {
+        val machine = GestureStateMachine()
+        machine.process(0.5f, 0.5f, false, false, 1_000L)
+        machine.process(0.5f, 0.5f, false, false, 1_500L)
+        assertTrue(machine.process(0.5f, 0.65f, false, false, 1_510L).single() is GestureStateMachine.Action.Swipe)
+
+        assertTrue(machine.process(0.5f, 0.5f, false, true, 1_520L).isEmpty())
+        assertTrue(machine.process(0.5f, 0.5f, false, true, 2_419L).isEmpty())
+        assertTrue(machine.process(0.5f, 0.5f, false, true, 2_420L).single() is GestureStateMachine.Action.Back)
+    }
+
+    @Test
+    fun pinchRemainsAvailableDuringScrollCooldown() {
         val machine = GestureStateMachine()
         machine.process(0.5f, 0.5f, false, false, 1_000L)
         machine.process(0.5f, 0.5f, false, false, 1_500L)
