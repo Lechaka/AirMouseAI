@@ -43,8 +43,9 @@ internal class GestureStateMachine(
     fun process(x: Float, y: Float, pinching: Boolean, fist: Boolean, now: Long): List<Action> {
         if (state == State.IDLE) beginDwell(x, y, now)
 
-        if (state == State.COOLDOWN) {
-            if (now - lastActionAt < scrollCooldownMs) return emptyList()
+        val scrollCoolingDown = state == State.COOLDOWN &&
+            now - lastActionAt < scrollCooldownMs
+        if (state == State.COOLDOWN && !scrollCoolingDown) {
             beginDwell(x, y, now)
         }
 
@@ -97,6 +98,9 @@ internal class GestureStateMachine(
             beginDwell(x, y, now)
             return emptyList()
         }
+
+        // A scroll cooldown suppresses only another wave; pinch and Back remain available.
+        if (scrollCoolingDown) return emptyList()
 
         // A stable hand position must be held before directional movement is armed.
         if (state != State.ARMED) {
