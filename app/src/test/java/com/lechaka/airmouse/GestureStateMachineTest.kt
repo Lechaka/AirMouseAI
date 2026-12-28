@@ -46,6 +46,17 @@ class GestureStateMachineTest {
     }
 
     @Test
+    fun pinchAndBackRemainAvailableDuringScrollCooldown() {
+        val machine = GestureStateMachine()
+        machine.process(0.5f, 0.5f, false, false, 1_000L)
+        machine.process(0.5f, 0.5f, false, false, 1_500L)
+        assertTrue(machine.process(0.5f, 0.65f, false, false, 1_510L).single() is GestureStateMachine.Action.Swipe)
+
+        assertTrue(machine.process(0.5f, 0.5f, true, false, 1_520L).isEmpty())
+        assertTrue(machine.process(0.5f, 0.5f, true, false, 1_536L).single() is GestureStateMachine.Action.Tap)
+    }
+
+    @Test
     fun losingHandResetsDwellAndArmedState() {
         val machine = GestureStateMachine()
         machine.process(0.5f, 0.5f, false, false, 1_000L)
