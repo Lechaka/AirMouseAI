@@ -12,11 +12,10 @@ import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
-import kotlin.math.abs
 
 /**
  * System-wide hand pointer and gesture actions.
- * Pinch = tap; dominant hand movement = scroll; held fist = Android Back.
+ * Pinch = tap; two-finger pose + vertical movement = scroll; held fist = Back.
  */
 class AirMouseAccessibilityService : AccessibilityService() {
     private lateinit var windowManager: WindowManager
@@ -27,6 +26,7 @@ class AirMouseAccessibilityService : AccessibilityService() {
     private var lastScrollAt = 0L
     private var scrollAnchorX = Float.NaN
     private var scrollAnchorY = Float.NaN
+    private var lastScrollGesture = false
     private var fistStartedAt = 0L
     private var backTriggeredForFist = false
     private var lastBackAt = 0L
@@ -50,7 +50,13 @@ class AirMouseAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun updatePointer(normalizedX: Float, normalizedY: Float, pinching: Boolean, backGesture: Boolean) {
+    fun updatePointer(
+        normalizedX: Float,
+        normalizedY: Float,
+        pinching: Boolean,
+        backGesture: Boolean,
+        scrollGesture: Boolean
+    ) {
         mainHandler.post {
             val view = pointerView ?: return@post
             val metrics = resources.displayMetrics
@@ -59,11 +65,11 @@ class AirMouseAccessibilityService : AccessibilityService() {
             view.setPointer(x, y)
             val now = System.currentTimeMillis()
 
-            // A closed fist held steadily invokes Android's system Back action once.
             if (backGesture) {
                 if (fistStartedAt == 0L) fistStartedAt = now
                 scrollAnchorX = Float.NaN
                 scrollAnchorY = Float.NaN
+                lastScrollGesture = false
                 if (!backTriggeredForFist && now - fistStartedAt >= BACK_HOLD_MS &&
                     now - lastBackAt >= BACK_COOLDOWN_MS
                 ) {
@@ -78,28 +84,33 @@ class AirMouseAccessibilityService : AccessibilityService() {
                 backTriggeredForFist = false
             }
 
-            if (pinching && !lastPinching && now - lastClickAt > CLICK_COOLDOWN_MS) {
-                lastClickAt = now
-                performTap(x, y)
-                resetScrollAnchor(x, y)
-            } else if (!pinching && !lastPinching) {
-                if (scrollAnchorX.isNaN() || scrollAnchorY.isNaN()) {
+            // Scrolling is now deliberate: hold index + middle fingers up,
+            // with ring + pinky folded, then move the hand vertically.
+            if (scrollGesture && !pinching) {
+                if (!lastScrollGesture || scrollAnchorX.isNaN() || scrollAnchorY.isNaN()) {
                     resetScrollAnchor(x, y)
                 } else if (now - lastScrollAt >= SCROLL_COOLDOWN_MS) {
-                    val dx = x - scrollAnchorX
                     val dy = y - scrollAnchorY
-                    val horizontal = abs(dx) >= metrics.widthPixels * SCROLL_THRESHOLD &&
-                        abs(dx) > abs(dy) * AXIS_DOMINANCE
-                    val vertical = abs(dy) >= metrics.heightPixels * SCROLL_THRESHOLD &&
-                        abs(dy) > abs(dx) * AXIS_DOMINANCE
-                    if (horizontal || vertical) {
+                    if (kotlin.math.abs(dy) >= metrics.heightPixels * SCROLL_THRESHOLD) {
                         lastScrollAt = now
+                        // Hand moving upward creates an upward screen swipe,
+                        // which scrolls the page down (natural scrolling).
                         performSwipe(scrollAnchorX, scrollAnchorY, x, y)
                         resetScrollAnchor(x, y)
                     }
                 }
-            } else if (pinching) {
-                resetScrollAnchor(x, y)
+                lastPinching = false
+                lastScrollGesture = true
+                return@post
+            }
+
+            lastScrollGesture = false
+            scrollAnchorX = Float.NaN
+            scrollAnchorY = Float.NaN
+
+            if (pinching && !lastPinching && now - lastClickAt > CLICK_COOLDOWN_MS) {
+                lastClickAt = now
+                performTap(x, y)
             }
             lastPinching = pinching
         }
@@ -113,7 +124,7 @@ class AirMouseAccessibilityService : AccessibilityService() {
     private fun performTap(x: Float, y: Float) {
         val path = Path().apply { moveTo(x, y) }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 70L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, TAP_DURATION_MS))
             .build()
         dispatchGesture(gesture, null, null)
     }
@@ -126,7 +137,7 @@ class AirMouseAccessibilityService : AccessibilityService() {
             lineTo(endX.coerceIn(2f, width - 2f), endY.coerceIn(2f, height - 2f))
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 420L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, SWIPE_DURATION_MS))
             .build()
         dispatchGesture(gesture, null, null)
     }
@@ -170,17 +181,26 @@ class AirMouseAccessibilityService : AccessibilityService() {
     }
 
     companion object {
-        private const val CLICK_COOLDOWN_MS = 350L
-        private const val SCROLL_COOLDOWN_MS = 650L
+        private const val CLICK_COOLDOWN_MS = 400L
+        private const val TAP_DURATION_MS = 90L
+        private const val SCROLL_COOLDOWN_MS = 280L
         private const val BACK_HOLD_MS = 900L
         private const val BACK_COOLDOWN_MS = 1400L
-        private const val SCROLL_THRESHOLD = 0.10f
-        private const val AXIS_DOMINANCE = 1.30f
+        private const val SCROLL_THRESHOLD = 0.025f
+        private const val SWIPE_DURATION_MS = 220L
 
         @Volatile private var instance: AirMouseAccessibilityService? = null
-        fun updateFromHand(x: Float, y: Float, pinching: Boolean, backGesture: Boolean) {
-            instance?.updatePointer(x, y, pinching, backGesture)
+
+        fun updateFromHand(
+            x: Float,
+            y: Float,
+            pinching: Boolean,
+            backGesture: Boolean,
+            scrollGesture: Boolean
+        ) {
+            instance?.updatePointer(x, y, pinching, backGesture, scrollGesture)
         }
+
         fun isRunning(): Boolean = instance != null
     }
 }
