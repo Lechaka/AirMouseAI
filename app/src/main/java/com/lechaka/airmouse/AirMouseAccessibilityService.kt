@@ -12,24 +12,16 @@ import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
-import kotlin.math.abs
 
 /**
  * System-wide hand pointer and gesture actions.
- * Pinch = tap; dominant hand movement = scroll; held fist = Android Back.
+ * GestureStateMachine debounces pinch, deliberate fist holds and directional swipes.
  */
 class AirMouseAccessibilityService : AccessibilityService() {
     private lateinit var windowManager: WindowManager
     private var pointerView: PointerView? = null
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var lastPinching = false
-    private var lastClickAt = 0L
-    private var lastScrollAt = 0L
-    private var scrollAnchorX = Float.NaN
-    private var scrollAnchorY = Float.NaN
-    private var fistStartedAt = 0L
-    private var backTriggeredForFist = false
-    private var lastBackAt = 0L
+    private val gestureStateMachine = GestureStateMachine()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -50,64 +42,40 @@ class AirMouseAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun updatePointer(normalizedX: Float, normalizedY: Float, pinching: Boolean, backGesture: Boolean) {
+    fun updatePointer(normalizedX: Float, normalizedY: Float, pinching: Boolean, fist: Boolean) {
         mainHandler.post {
             val view = pointerView ?: return@post
             val metrics = resources.displayMetrics
             val x = normalizedX.coerceIn(0f, 1f) * metrics.widthPixels
             val y = normalizedY.coerceIn(0f, 1f) * metrics.heightPixels
             view.setPointer(x, y)
-            val now = System.currentTimeMillis()
 
-            // A closed fist held steadily invokes Android's system Back action once.
-            if (backGesture) {
-                if (fistStartedAt == 0L) fistStartedAt = now
-                scrollAnchorX = Float.NaN
-                scrollAnchorY = Float.NaN
-                if (!backTriggeredForFist && now - fistStartedAt >= BACK_HOLD_MS &&
-                    now - lastBackAt >= BACK_COOLDOWN_MS
-                ) {
-                    backTriggeredForFist = true
-                    lastBackAt = now
-                    performGlobalAction(GLOBAL_ACTION_BACK)
+            gestureStateMachine.process(
+                normalizedX.coerceIn(0f, 1f),
+                normalizedY.coerceIn(0f, 1f),
+                pinching,
+                fist,
+                System.currentTimeMillis()
+            ).forEach { action ->
+                when (action) {
+                    is GestureStateMachine.Action.Tap -> performTap(
+                        action.x * metrics.widthPixels,
+                        action.y * metrics.heightPixels
+                    )
+                    is GestureStateMachine.Action.Swipe -> performSwipe(
+                        action.startX * metrics.widthPixels,
+                        action.startY * metrics.heightPixels,
+                        action.endX * metrics.widthPixels,
+                        action.endY * metrics.heightPixels
+                    )
+                    GestureStateMachine.Action.Back -> performGlobalAction(GLOBAL_ACTION_BACK)
                 }
-                lastPinching = false
-                return@post
-            } else {
-                fistStartedAt = 0L
-                backTriggeredForFist = false
             }
-
-            if (pinching && !lastPinching && now - lastClickAt > CLICK_COOLDOWN_MS) {
-                lastClickAt = now
-                performTap(x, y)
-                resetScrollAnchor(x, y)
-            } else if (!pinching && !lastPinching) {
-                if (scrollAnchorX.isNaN() || scrollAnchorY.isNaN()) {
-                    resetScrollAnchor(x, y)
-                } else if (now - lastScrollAt >= SCROLL_COOLDOWN_MS) {
-                    val dx = x - scrollAnchorX
-                    val dy = y - scrollAnchorY
-                    val horizontal = abs(dx) >= metrics.widthPixels * SCROLL_THRESHOLD &&
-                        abs(dx) > abs(dy) * AXIS_DOMINANCE
-                    val vertical = abs(dy) >= metrics.heightPixels * SCROLL_THRESHOLD &&
-                        abs(dy) > abs(dx) * AXIS_DOMINANCE
-                    if (horizontal || vertical) {
-                        lastScrollAt = now
-                        performSwipe(scrollAnchorX, scrollAnchorY, x, y)
-                        resetScrollAnchor(x, y)
-                    }
-                }
-            } else if (pinching) {
-                resetScrollAnchor(x, y)
-            }
-            lastPinching = pinching
         }
     }
 
-    private fun resetScrollAnchor(x: Float, y: Float) {
-        scrollAnchorX = x
-        scrollAnchorY = y
+    fun onHandLost() {
+        mainHandler.post { gestureStateMachine.onHandLost() }
     }
 
     private fun performTap(x: Float, y: Float) {
@@ -140,6 +108,7 @@ class AirMouseAccessibilityService : AccessibilityService() {
                 try { windowManager.removeView(view) } catch (_: Exception) { }
             }
             pointerView = null
+            gestureStateMachine.onHandLost()
         }
         if (instance === this) instance = null
         super.onDestroy()
@@ -170,17 +139,16 @@ class AirMouseAccessibilityService : AccessibilityService() {
     }
 
     companion object {
-        private const val CLICK_COOLDOWN_MS = 350L
-        private const val SCROLL_COOLDOWN_MS = 650L
-        private const val BACK_HOLD_MS = 900L
-        private const val BACK_COOLDOWN_MS = 1400L
-        private const val SCROLL_THRESHOLD = 0.10f
-        private const val AXIS_DOMINANCE = 1.30f
-
         @Volatile private var instance: AirMouseAccessibilityService? = null
-        fun updateFromHand(x: Float, y: Float, pinching: Boolean, backGesture: Boolean) {
-            instance?.updatePointer(x, y, pinching, backGesture)
+
+        fun updateFromHand(x: Float, y: Float, pinching: Boolean, fist: Boolean) {
+            instance?.updatePointer(x, y, pinching, fist)
         }
+
+        fun notifyHandLost() {
+            instance?.onHandLost()
+        }
+
         fun isRunning(): Boolean = instance != null
     }
 }
